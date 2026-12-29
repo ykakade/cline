@@ -2128,6 +2128,12 @@ export class HubRuntimeHost implements RuntimeHost {
 							: event.event === "run.failed"
 								? "error"
 								: "completed";
+				if (event.event === "run.failed" && !event.payload?.result) {
+					// A run drained from the pending-prompt queue has no `run.started`
+					// of its own, so the marker can still be the previous run's and
+					// would hide this failure.
+					this.agentDoneEmittedForCurrentRunBySession.delete(sessionId);
+				}
 				this.emitAgentDoneIfNeeded({
 					sessionId,
 					payload: {

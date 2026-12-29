@@ -1401,6 +1401,63 @@ describe("HubRuntimeHost", () => {
 		);
 	});
 
+	it("reports the failure of a drained run after the previous run was done", async () => {
+		type HubEvent = {
+			version: 1;
+			event: "agent.done" | "run.completed" | "run.failed";
+			sessionId: string;
+			payload?: Record<string, unknown>;
+		};
+		let onEvent: ((event: HubEvent) => void) | undefined;
+		subscribeMock.mockImplementation((listener) => {
+			onEvent = listener;
+			return () => {};
+		});
+		commandMock.mockResolvedValue({
+			payload: {
+				session: {
+					sessionId: "sess-1",
+					status: "running",
+					createdAt: Date.now(),
+					updatedAt: Date.now(),
+					workspaceRoot: "/tmp/project",
+					cwd: "/tmp/project",
+				},
+			},
+		});
+		const events: CoreSessionEvent[] = [];
+
+		const { HubRuntimeHost } = await import("./hub-runtime-host");
+		const host = new HubRuntimeHost({ url: "ws://127.0.0.1:25463/hub" });
+		host.subscribe((event) => events.push(event));
+		await host.startSession({
+			config: createConfig(),
+			source: SessionSource.CLI,
+			interactive: true,
+		});
+		const send = (event: HubEvent["event"], payload: Record<string, unknown>) =>
+			onEvent?.({ version: 1, event, sessionId: "sess-1", payload });
+
+		send("agent.done", { reason: "completed", text: "first", iterations: 1 });
+		send("run.completed", { reason: "completed", result: {} });
+		// The queued prompt's run fails; it never had a run.started.
+		send("run.failed", {
+			reason: "error",
+			error: "provider is down",
+			text: "provider is down",
+		});
+
+		const done = events.flatMap((event) =>
+			event.type === "agent_event" && event.payload.event.type === "done"
+				? [event.payload.event]
+				: [],
+		);
+		expect(done).toEqual([
+			expect.objectContaining({ reason: "completed", text: "first" }),
+			expect.objectContaining({ reason: "error", text: "provider is down" }),
+		]);
+	});
+
 	it("synthesizes done from run.completed when no agent.done was observed", async () => {
 		let onEvent:
 			| ((event: {
