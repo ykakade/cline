@@ -27,6 +27,7 @@ import { PROTOCOL_VERSION, RequestError } from "@agentclientprotocol/sdk";
 import {
 	type AgentEvent,
 	type ClineCore,
+	type CoreSessionEvent,
 	Llms,
 	ProviderSettingsManager,
 	SessionSource,
@@ -70,6 +71,14 @@ import {
 	sendCurrentModeUpdate,
 	sendSessionInfoUpdate,
 } from "./session-updates";
+import {
+	AcpTurn,
+	parseSteeringRequest,
+	SESSION_STEERING_METHOD,
+	type SessionSteeringResponse,
+	STEERING_PROMPT_REQUIRED,
+	steeringTextFromBlocks,
+} from "./steering";
 
 const CHAT_MODEL_QUERY_OPTIONS = {
 	filter: "chat",
@@ -93,6 +102,8 @@ interface SessionState {
 	activeSessionId?: string;
 	/** Abort controller for the current prompt, if running. */
 	abortController?: AbortController;
+	/** The prompt turn in progress, if any. */
+	turn?: AcpTurn;
 	/** Unsubscribe function for the agent event listener. */
 	unsubscribe?: () => void;
 	/**
@@ -144,6 +155,7 @@ export class AcpAgent implements Agent {
 				name,
 				version,
 			},
+			_meta: { steering: { supported: true } },
 			authMethods: getAcpAuthMethods().map((m) => ({
 				id: m.id,
 				name: m.name,
@@ -338,28 +350,47 @@ export class AcpAgent implements Agent {
 			return { stopReason: "end_turn" };
 		}
 
+		// A prompt sent while another one runs is queued behind it. It must not
+		// replace the running turn's state, or that turn could no longer be
+		// cancelled or steered.
+		while (session.turn) {
+			const runningTurn = session.turn;
+			await runningTurn.ready;
+			if (
+				session.turn === runningTurn &&
+				session.sessionManager &&
+				session.activeSessionId
+			) {
+				await session.sessionManager.send({
+					sessionId: session.activeSessionId,
+					prompt: promptText,
+					delivery: "queue",
+				});
+				return { stopReason: "end_turn" };
+			}
+		}
+
 		const abortController = new AbortController();
+		const turn = new AcpTurn(abortController.signal);
 		session.abortController = abortController;
+		session.turn = turn;
 		session.fatalError = undefined;
-
-		// If cancel() was already called before prompt() started, bail early.
-		if (abortController.signal.aborted) {
-			session.abortController = undefined;
-			return { stopReason: "cancelled" };
-		}
-
-		await this.ensureSessionManager(session, params.sessionId);
-
-		// Re-check after async initialization.
-		if (abortController.signal.aborted) {
-			session.abortController = undefined;
-			return { stopReason: "cancelled" };
-		}
 
 		let stopReason: StopReason = "end_turn";
 		try {
+			await this.ensureSessionManager(session, params.sessionId);
+
+			// Re-check after async initialization.
+			if (abortController.signal.aborted) {
+				return { stopReason: "cancelled" };
+			}
+
 			const onAbort = () => {
 				if (session.activeSessionId && session.sessionManager) {
+					turn.withdrawUndelivered(
+						session.sessionManager,
+						session.activeSessionId,
+					);
 					session.sessionManager
 						.abort(session.activeSessionId, abortController.signal.reason)
 						.catch(() => {});
@@ -382,7 +413,24 @@ export class AcpAgent implements Agent {
 			if (result) {
 				stopReason = mapFinishReason(result.finishReason);
 			}
+			if (result?.finishReason === "error") {
+				// The runtime keeps undelivered steers queued after a failure; they
+				// would otherwise surface in a later, unrelated turn.
+				turn.withdrawUndelivered(sessionManager, activeSessionId);
+			}
+			const followUp = await turn.settle(sessionManager, activeSessionId);
+			if (abortController.signal.aborted) {
+				stopReason = "cancelled";
+			} else if (followUp) {
+				stopReason = mapFinishReason(followUp.finishReason);
+				if (followUp.finishReason === "error") {
+					// Over the hub, a failed follow-up run has no `error` event.
+					session.fatalError ??= new Error(describeAgentError(followUp.text));
+				}
+			}
 		} finally {
+			turn.close();
+			session.turn = undefined;
 			session.abortController = undefined;
 		}
 
@@ -402,6 +450,46 @@ export class AcpAgent implements Agent {
 		}
 
 		return { stopReason };
+	}
+
+	async extMethod(
+		method: string,
+		params: Record<string, unknown>,
+	): Promise<Record<string, unknown>> {
+		if (method === SESSION_STEERING_METHOD) {
+			return this.steer(params);
+		}
+		throw RequestError.methodNotFound(method);
+	}
+
+	/** Add a message to the running turn; never starts a turn by itself. */
+	private async steer(
+		params: Record<string, unknown>,
+	): Promise<SessionSteeringResponse> {
+		const { sessionId, prompt } = parseSteeringRequest(params);
+		const session = this.sessions.get(sessionId);
+		if (!session) {
+			throw RequestError.invalidParams(
+				{ field: "sessionId" },
+				`unknown session: ${sessionId}`,
+			);
+		}
+		const turn = session.turn;
+		if (!turn) {
+			return STEERING_PROMPT_REQUIRED;
+		}
+		const text = steeringTextFromBlocks(prompt);
+
+		// A steer that reaches the runtime before the run starts would run as a
+		// turn of its own, ahead of the prompt it is meant to steer.
+		await turn.ready;
+		const { sessionManager, activeSessionId } = session;
+		if (!sessionManager || !activeSessionId) {
+			return STEERING_PROMPT_REQUIRED;
+		}
+		return (await turn.steer(sessionManager, activeSessionId, text))
+			? { outcome: "injected" }
+			: STEERING_PROMPT_REQUIRED;
 	}
 
 	async cancel(params: CancelNotification): Promise<void> {
@@ -598,6 +686,7 @@ export class AcpAgent implements Agent {
 			if (session.abortController) {
 				session.abortController.abort();
 			}
+			session.turn?.close();
 			if (session.unsubscribe) {
 				session.unsubscribe();
 			}
@@ -669,6 +758,7 @@ export class AcpAgent implements Agent {
 		if (session.abortController) {
 			session.abortController.abort();
 		}
+		session.turn?.close();
 		if (session.unsubscribe) {
 			session.unsubscribe();
 			session.unsubscribe = undefined;
@@ -731,7 +821,7 @@ export class AcpAgent implements Agent {
 			session.pendingInitialMessages = undefined;
 		}
 
-		session.unsubscribe = subscribeToAgentEvents(
+		const unsubscribeAgentEvents = subscribeToAgentEvents(
 			sessionManager,
 			(event: AgentEvent) => {
 				// Remember unrecoverable failures so prompt() can fail the turn.
@@ -744,6 +834,14 @@ export class AcpAgent implements Agent {
 				forwardAgentEvent(this.conn, acpSessionId, event);
 			},
 		);
+		const unsubscribeTurn = sessionManager.subscribe(
+			(event: CoreSessionEvent) =>
+				session.turn?.handleEvent(event, sessionManager),
+		);
+		session.unsubscribe = () => {
+			unsubscribeAgentEvents();
+			unsubscribeTurn();
+		};
 
 		const started = await sessionManager.start({
 			source: SessionSource.CLI,

@@ -95,6 +95,7 @@ Anything that speaks ACP can run Cline the same way — point it at `cline --acp
 - **Model and provider selection** — pick any model from the active provider's catalog, or switch providers, from the client's model picker.
 - **Permission prompts** — file edits and commands are approved through the client's permission UI. Nothing is auto-approved by default, but you can [auto-approve all tools](#auto-approving-tools) per session or at launch.
 - **Session resume** — conversations are persisted, so clients that support session loading can restore a thread after a restart.
+- **Steering** — clients that support it can send a message to a running turn. Cline picks it up at its next step instead of waiting for the turn to end. See [Steering a running turn](#steering-a-running-turn).
 - **Images** — prompts can include images for vision-capable models.
 - **Organization switching** — Cline team accounts can switch between personal and organization billing.
 
@@ -121,6 +122,33 @@ By default every file edit and command goes through the client's permission UI. 
 <Warning>
 With auto-approval on, Cline edits files and runs commands without asking. Only enable it in workspaces where you're comfortable with unattended changes.
 </Warning>
+
+## Steering a running turn
+
+This section is for client developers. ACP has no built-in way to add a message to a running turn, so Cline supports the `_session/steering` extension request that other ACP agents also use. Cline advertises it in the `initialize` response:
+
+```json
+{ "_meta": { "steering": { "supported": true } } }
+```
+
+Send the request while a `session/prompt` is in progress. `prompt` accepts text blocks only:
+
+```json
+{
+  "method": "_session/steering",
+  "params": {
+    "sessionId": "...",
+    "prompt": [{ "type": "text", "text": "Use the existing helper instead" }]
+  }
+}
+```
+
+| Response | Meaning |
+|---|---|
+| `{ "outcome": "injected" }` | The running turn takes the message at its next model request. The open `session/prompt` responds after Cline has handled it. |
+| `{ "outcome": "promptRequired", "reason": "noRunningTurn" }` | No turn is running. Send the message as a normal `session/prompt`. |
+
+`session/cancel` also discards steering messages that Cline has not picked up yet.
 
 ## Environment variables
 
