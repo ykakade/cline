@@ -10,6 +10,7 @@
 // model `contextWindow` onto it.
 
 import type {
+	BasicLogger,
 	GatewayProviderContext,
 	GatewayResolvedProviderConfig,
 } from "@cline/shared";
@@ -118,9 +119,72 @@ export function withOllamaResponseTimeout(
 	}) as typeof fetch;
 }
 
+/**
+ * Wrap a fetch for Ollama's `/api/chat`: when a model rejects `think` with a
+ * 400 (`"... does not support thinking"`), retry once without the `think`
+ * field so the Ollama server default applies. Rejections are not cached:
+ * Ollama checks capabilities before loading the model, so the extra round
+ * trip is cheap, and a cached answer could go stale after `ollama pull`.
+ */
+export function withOllamaThinkFallback(
+	baseFetch: typeof fetch,
+	logger?: BasicLogger,
+): typeof fetch {
+	return (async (input, init) => {
+		const response = await baseFetch(input, init);
+		if (response.status !== 400 || typeof init?.body !== "string") {
+			return response;
+		}
+
+		let requestBody: Record<string, unknown>;
+		try {
+			const parsed = JSON.parse(init.body);
+			if (
+				typeof parsed !== "object" ||
+				parsed === null ||
+				Array.isArray(parsed)
+			) {
+				return response;
+			}
+			const think = (parsed as Record<string, unknown>).think;
+			const wantsThinking =
+				think === true || (typeof think === "string" && think.length > 0);
+			if (!wantsThinking) {
+				return response;
+			}
+			const errorText = (await response.clone().text()).toLowerCase();
+			if (!errorText.includes("does not support thinking")) {
+				return response;
+			}
+			requestBody = parsed as Record<string, unknown>;
+		} catch {
+			return response;
+		}
+
+		// Caller cancellation wins over the retry.
+		init.signal?.throwIfAborted();
+
+		const retryBody = { ...requestBody };
+		delete retryBody.think;
+		await response.body?.cancel().catch(() => {});
+		logger?.log(
+			"Ollama model does not support thinking; retrying request without it",
+			{
+				severity: "warn",
+				providerId: "ollama",
+				modelId: requestBody.model,
+			},
+		);
+		return await baseFetch(input, {
+			...init,
+			body: JSON.stringify(retryBody),
+		});
+	}) as typeof fetch;
+}
+
 export async function createOllamaProviderModule(
 	config: GatewayResolvedProviderConfig,
-	_context: GatewayProviderContext,
+	context: GatewayProviderContext,
 ): Promise<ProviderFactoryResult> {
 	// An API key is only needed for Ollama Cloud (ollama.com); local servers
 	// accept unauthenticated requests, so a missing key is not an error.
@@ -136,9 +200,12 @@ export async function createOllamaProviderModule(
 		...(baseURL ? { baseURL } : {}),
 		...(Object.keys(headers).length > 0 ? { headers } : {}),
 		compatibility: "strict",
-		fetch: withOllamaResponseTimeout(
-			ensureFetch(config.fetch),
-			readOllamaTimeoutMs(config),
+		fetch: withOllamaThinkFallback(
+			withOllamaResponseTimeout(
+				ensureFetch(config.fetch),
+				readOllamaTimeoutMs(config),
+			),
+			context.logger,
 		),
 	});
 	// Empty-response retries (a common local-backend glitch that otherwise

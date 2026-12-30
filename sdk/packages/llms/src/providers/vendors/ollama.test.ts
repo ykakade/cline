@@ -9,6 +9,7 @@ import {
 	OLLAMA_DEFAULT_TIMEOUT_MS,
 	readOllamaTimeoutMs,
 	withOllamaResponseTimeout,
+	withOllamaThinkFallback,
 } from "./ollama";
 
 const createOllamaMock = vi.hoisted(() => vi.fn());
@@ -138,6 +139,142 @@ describe("withOllamaResponseTimeout", () => {
 		const assertion = expect(pending).rejects.toThrow("user cancelled");
 		upstream.abort(new Error("user cancelled"));
 		await assertion;
+	});
+});
+
+describe("withOllamaThinkFallback", () => {
+	const modelId = "phi4-mini-reasoning:3.8b";
+	const rejectThinking = () =>
+		new Response(
+			JSON.stringify({ error: `"${modelId}" does not support thinking` }),
+			{ status: 400, headers: { "content-type": "application/json" } },
+		);
+
+	it("does not retry a different 400 and leaves its body readable", async () => {
+		let calls = 0;
+		const fetchStub = (async () => {
+			calls++;
+			return new Response(JSON.stringify({ error: "does not support tools" }), {
+				status: 400,
+				headers: { "content-type": "application/json" },
+			});
+		}) as typeof fetch;
+
+		const wrapped = withOllamaThinkFallback(fetchStub);
+		const response = await wrapped("http://localhost:11434/api/chat", {
+			method: "POST",
+			body: JSON.stringify({ model: modelId, think: true }),
+		});
+
+		expect(calls).toBe(1);
+		expect(response.status).toBe(400);
+		expect(await response.json()).toEqual({ error: "does not support tools" });
+	});
+
+	it("does not retry a thinking rejection when the request did not ask for thinking", async () => {
+		for (const body of [{ model: modelId }, { model: modelId, think: false }]) {
+			let calls = 0;
+			const fetchStub = (async () => {
+				calls++;
+				return rejectThinking();
+			}) as typeof fetch;
+
+			const wrapped = withOllamaThinkFallback(fetchStub);
+			const response = await wrapped("http://localhost:11434/api/chat", {
+				method: "POST",
+				body: JSON.stringify(body),
+			});
+
+			expect(calls).toBe(1);
+			expect(response.status).toBe(400);
+			expect(await response.text()).toContain("does not support thinking");
+		}
+	});
+
+	it("returns a failed retry as-is after exactly one resend", async () => {
+		let calls = 0;
+		const fetchStub = (async () => {
+			calls++;
+			return calls === 1
+				? rejectThinking()
+				: new Response(JSON.stringify({ error: "still failing" }), {
+						status: 500,
+						headers: { "content-type": "application/json" },
+					});
+		}) as typeof fetch;
+
+		const wrapped = withOllamaThinkFallback(fetchStub);
+		const response = await wrapped("http://localhost:11434/api/chat", {
+			method: "POST",
+			body: JSON.stringify({ model: modelId, think: true }),
+		});
+
+		expect(calls).toBe(2);
+		expect(response.status).toBe(500);
+		expect(await response.json()).toEqual({ error: "still failing" });
+	});
+
+	it("does not resend when the caller aborted after the first response", async () => {
+		const controller = new AbortController();
+		let calls = 0;
+		const fetchStub = (async () => {
+			calls++;
+			controller.abort(new Error("caller cancelled"));
+			return rejectThinking();
+		}) as typeof fetch;
+
+		const wrapped = withOllamaThinkFallback(fetchStub);
+		await expect(
+			wrapped("http://localhost:11434/api/chat", {
+				method: "POST",
+				signal: controller.signal,
+				body: JSON.stringify({ model: modelId, think: true }),
+			}),
+		).rejects.toThrow("caller cancelled");
+		expect(calls).toBe(1);
+	});
+
+	it("preserves headers and method on retry and logs once with the model id", async () => {
+		const log = vi.fn();
+		const debug = vi.fn();
+		const calls: Array<RequestInit | undefined> = [];
+		const fetchStub = (async (_input, init) => {
+			calls.push(init);
+			return calls.length === 1
+				? rejectThinking()
+				: new Response("ok", { status: 200 });
+		}) as typeof fetch;
+
+		const wrapped = withOllamaThinkFallback(fetchStub, { log, debug });
+		const response = await wrapped("http://localhost:11434/api/chat", {
+			method: "POST",
+			headers: {
+				"content-type": "application/json",
+				authorization: "Bearer test-key",
+			},
+			body: JSON.stringify({
+				model: modelId,
+				messages: [{ role: "user", content: "hi" }],
+				think: true,
+				options: { num_ctx: 65536 },
+			}),
+		});
+
+		expect(response.status).toBe(200);
+		expect(calls).toHaveLength(2);
+		expect(calls[1]?.method).toBe("POST");
+		expect(calls[1]?.headers).toEqual(calls[0]?.headers);
+		expect(JSON.parse(calls[1]?.body as string)).toEqual({
+			model: modelId,
+			messages: [{ role: "user", content: "hi" }],
+			options: { num_ctx: 65536 },
+		});
+		expect(log).toHaveBeenCalledTimes(1);
+		expect(log).toHaveBeenCalledWith(expect.stringMatching(/thinking/i), {
+			severity: "warn",
+			providerId: "ollama",
+			modelId,
+		});
 	});
 });
 

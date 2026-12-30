@@ -68,14 +68,28 @@ async function streamThroughVendor({
 	responseLines,
 	prompt,
 	providerOptions,
+	rejectThinking = false,
 }: {
 	responseLines: Array<Record<string, unknown>>;
 	prompt: LanguageModelV4Prompt;
 	providerOptions?: LanguageModelV4CallOptions["providerOptions"];
+	rejectThinking?: boolean;
 }): Promise<WireResult> {
 	const requests: OllamaChatRequest[] = [];
 	const fetchStub = (async (_input, init) => {
-		requests.push(JSON.parse(init?.body as string));
+		const request = JSON.parse(init?.body as string) as OllamaChatRequest;
+		requests.push(request);
+		if (rejectThinking && request.think) {
+			return new Response(
+				JSON.stringify({
+					error: `"${request.model}" does not support thinking`,
+				}),
+				{
+					status: 400,
+					headers: { "content-type": "application/json" },
+				},
+			);
+		}
 		const body = `${responseLines.map((line) => JSON.stringify(line)).join("\n")}\n`;
 		return new Response(body, {
 			status: 200,
@@ -144,6 +158,47 @@ describe("ollama wire contract (real provider package)", () => {
 			providerOptions: { ollama: { think: false } },
 		});
 		expect(disabled.requests[0].think).toBe(false);
+	});
+
+	it("retries without think when the model rejects thinking, preserving the rest of the request", async () => {
+		const { requests, parts } = await streamThroughVendor({
+			responseLines: [textChunk("hi"), DONE_CHUNK],
+			prompt: userText("hello"),
+			providerOptions: {
+				ollama: { think: true, options: { num_ctx: 65536 } },
+			},
+			rejectThinking: true,
+		});
+
+		expect(requests).toHaveLength(2);
+		expect(requests[0].think).toBe(true);
+		expect(requests[1]).not.toHaveProperty("think");
+		const expectedRetry = { ...requests[0] };
+		delete expectedRetry.think;
+		expect(requests[1]).toEqual(expectedRetry);
+		expect(requests[1].options).toEqual({ num_ctx: 65536 });
+
+		const text = parts
+			.filter(
+				(part): part is { type: "text-delta"; delta: string } =>
+					part.type === "text-delta",
+			)
+			.map((part) => part.delta)
+			.join("");
+		expect(text).toBe("hi");
+		expect(parts.find((part) => part.type === "error")).toBeUndefined();
+	});
+
+	it("leaves models that support thinking untouched", async () => {
+		const { requests, parts } = await streamThroughVendor({
+			responseLines: [textChunk("hi"), DONE_CHUNK],
+			prompt: userText("hello"),
+			providerOptions: { ollama: { think: true } },
+		});
+
+		expect(requests).toHaveLength(1);
+		expect(requests[0].think).toBe(true);
+		expect(parts.find((part) => part.type === "error")).toBeUndefined();
 	});
 
 	it("routes options.num_ctx through the provider bucket", async () => {
